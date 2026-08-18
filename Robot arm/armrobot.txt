@@ -1,0 +1,746 @@
+/*
+============================================================
+ROBOT ARM 4 DOF BERBASIS ARDUINO MEGA
+OPEN-LOOP CONTROL
+============================================================
+
+INPUT
+------------------------------------------------------------
+A0 = Flex Sensor Shoulder
+A1 = Flex Sensor Gripper
+A2 = Flex Sensor Elbow
+A3 = Joystick Base
+
+OUTPUT
+------------------------------------------------------------
+D4  = Servo Base
+D9  = Servo Shoulder
+D10 = Servo Elbow
+D6  = Servo Gripper
+
+FITUR
+------------------------------------------------------------
+1. Open-loop control
+2. Exponential low-pass filter
+3. Piecewise linear mapping
+4. Smooth servo movement
+5. Anti-jitter atau deadband
+6. Dead zone joystick
+7. Pembatasan sudut mekanis
+8. Serial monitor berkala
+
+CATATAN
+------------------------------------------------------------
+Gunakan catu daya eksternal untuk motor servo.
+GND catu daya servo harus dihubungkan dengan GND Arduino.
+============================================================
+*/
+#include <Arduino.h>
+#include <Servo.h>
+
+// ============================================================
+// OBJEK SERVO
+// ============================================================
+
+Servo servoBase;
+Servo servoShoulder;
+Servo servoElbow;
+Servo servoGripper;
+
+// ============================================================
+// KONFIGURASI PIN
+// ============================================================
+
+const byte PIN_FLEX_SHOULDER = A0;
+const byte PIN_FLEX_GRIPPER  = A1;
+const byte PIN_FLEX_ELBOW    = A2;
+const byte PIN_JOYSTICK_BASE = A3;
+
+const byte PIN_SERVO_BASE     = 4;
+const byte PIN_SERVO_SHOULDER = 9;
+const byte PIN_SERVO_ELBOW    = 10;
+const byte PIN_SERVO_GRIPPER  = 6;
+
+// ============================================================
+// POSISI AWAL SERVO
+// ============================================================
+
+const int INITIAL_BASE_ANGLE     = 90;
+const int INITIAL_SHOULDER_ANGLE = 0;
+const int INITIAL_ELBOW_ANGLE    = 90;
+const int INITIAL_GRIPPER_ANGLE  = 60;
+
+// ============================================================
+// BATAS SUDUT SERVO
+// ============================================================
+
+const int BASE_MIN_ANGLE = 10;
+const int BASE_MAX_ANGLE = 170;
+
+const int SHOULDER_MIN_ANGLE = 0;
+const int SHOULDER_MAX_ANGLE = 120;
+
+const int ELBOW_MIN_ANGLE = 0;
+const int ELBOW_MAX_ANGLE = 180;
+
+const int GRIPPER_MIN_ANGLE = 0;
+const int GRIPPER_MAX_ANGLE = 60;
+
+// ============================================================
+// KONFIGURASI JOYSTICK BASE
+// ============================================================
+
+const int JOYSTICK_LEFT_LIMIT  = 470;
+const int JOYSTICK_RIGHT_LIMIT = 550;
+
+const int BASE_MIN_SPEED = 1;
+const int BASE_MAX_SPEED = 5;
+
+// ============================================================
+// KOEFISIEN LOW-PASS FILTER
+//
+// y(k) = alpha × x(k) + (1 - alpha) × y(k-1)
+// ============================================================
+
+const float ALPHA_JOYSTICK = 0.10;
+const float ALPHA_SHOULDER = 0.10;
+const float ALPHA_ELBOW    = 0.04;
+const float ALPHA_GRIPPER  = 0.08;
+
+// ============================================================
+// SMOOTH MOVEMENT DAN ANTI-JITTER
+// ============================================================
+
+const int SHOULDER_STEP = 2;
+const int ELBOW_STEP    = 1;
+const int GRIPPER_STEP  = 1;
+
+const int SERVO_DEADBAND = 3;
+
+// ============================================================
+// KALIBRASI FLEX SENSOR SHOULDER
+//
+// Lurus        = 25 ADC  → servo 0°
+// Tekukan 30°  = 85 ADC  → servo 30°
+// Tekukan 60°  = 108 ADC → servo 60°
+// Tekukan 90°  = 150 ADC → servo 90°
+// Tekukan 120° = 185 ADC → servo 120°
+// ============================================================
+
+const int SHOULDER_ADC_0   = 25;
+const int SHOULDER_ADC_30  = 85;
+const int SHOULDER_ADC_60  = 108;
+const int SHOULDER_ADC_90  = 150;
+const int SHOULDER_ADC_120 = 185;
+
+// ============================================================
+// KALIBRASI FLEX SENSOR ELBOW
+//
+// 90° atas  = 277 ADC → servo 0°
+// 60° atas  = 190 ADC → servo 30°
+// 30° atas  = 185 ADC → servo 60°
+// Lurus      = 155 ADC → servo 90°
+// 30° bawah = 145 ADC → servo 120°
+// 60° bawah = 135 ADC → servo 150°
+// 90° bawah = 125 ADC → servo 180°
+// ============================================================
+
+const int ELBOW_ADC_UP_90    = 277;
+const int ELBOW_ADC_UP_60    = 190;
+const int ELBOW_ADC_UP_30    = 185;
+const int ELBOW_ADC_STRAIGHT = 155;
+const int ELBOW_ADC_DOWN_30  = 145;
+const int ELBOW_ADC_DOWN_60  = 135;
+const int ELBOW_ADC_DOWN_90  = 125;
+
+// ============================================================
+// KALIBRASI FLEX SENSOR GRIPPER
+//
+// Terbuka  = 25 ADC  → servo 60°
+// Tertutup = 120 ADC → servo 0°
+// ============================================================
+
+const int GRIPPER_ADC_OPEN  = 25;
+const int GRIPPER_ADC_CLOSE = 120;
+
+// ============================================================
+// VARIABEL BASE
+// ============================================================
+
+float filteredJoystick = 0.0;
+int currentBase = INITIAL_BASE_ANGLE;
+
+// ============================================================
+// VARIABEL SHOULDER
+// ============================================================
+
+int rawShoulder = 0;
+float filteredShoulder = 0.0;
+
+int targetShoulder = INITIAL_SHOULDER_ANGLE;
+int currentShoulder = INITIAL_SHOULDER_ANGLE;
+
+// ============================================================
+// VARIABEL ELBOW
+// ============================================================
+
+int rawElbow = 0;
+float filteredElbow = 0.0;
+
+int targetElbow = INITIAL_ELBOW_ANGLE;
+int currentElbow = INITIAL_ELBOW_ANGLE;
+
+// ============================================================
+// VARIABEL GRIPPER
+// ============================================================
+
+int rawGripper = 0;
+float filteredGripper = 0.0;
+
+int targetGripper = INITIAL_GRIPPER_ANGLE;
+int currentGripper = INITIAL_GRIPPER_ANGLE;
+
+// ============================================================
+// SERIAL MONITOR
+// ============================================================
+
+unsigned long previousSerialTime = 0;
+const unsigned long SERIAL_INTERVAL = 200;
+
+const unsigned long LOOP_DELAY_MS = 15;
+
+// ============================================================
+// PROTOTIPE FUNGSI
+// ============================================================
+
+void initializeSensors();
+
+void controlBase();
+void controlShoulder();
+void controlElbow();
+void controlGripper();
+
+void smoothServo(
+  int &currentAngle,
+  int targetAngle,
+  Servo &servoMotor,
+  int movementStep
+);
+
+float lowPassFilter(
+  float previousValue,
+  float newValue,
+  float alpha
+);
+
+float mapFloat(
+  float inputValue,
+  float inputMin,
+  float inputMax,
+  float outputMin,
+  float outputMax
+);
+
+void serialMonitor();
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  servoBase.attach(PIN_SERVO_BASE);
+  servoShoulder.attach(PIN_SERVO_SHOULDER);
+  servoElbow.attach(PIN_SERVO_ELBOW);
+  servoGripper.attach(PIN_SERVO_GRIPPER);
+
+  servoBase.write(INITIAL_BASE_ANGLE);
+  servoShoulder.write(INITIAL_SHOULDER_ANGLE);
+  servoElbow.write(INITIAL_ELBOW_ANGLE);
+  servoGripper.write(INITIAL_GRIPPER_ANGLE);
+
+  delay(1000);
+
+  initializeSensors();
+
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("ROBOT ARM 4 DOF SIAP DIGUNAKAN");
+  Serial.println("Kalibrasi flex sensor baru telah aktif");
+  Serial.println("========================================");
+}
+
+// ============================================================
+// LOOP UTAMA
+// ============================================================
+
+void loop() {
+
+  controlBase();
+  controlShoulder();
+  controlElbow();
+  controlGripper();
+
+  serialMonitor();
+
+  delay(LOOP_DELAY_MS);
+}
+
+// ============================================================
+// INISIALISASI SENSOR
+// ============================================================
+
+void initializeSensors() {
+
+  rawShoulder = analogRead(PIN_FLEX_SHOULDER);
+  rawElbow    = analogRead(PIN_FLEX_ELBOW);
+  rawGripper  = analogRead(PIN_FLEX_GRIPPER);
+
+  filteredShoulder = rawShoulder;
+  filteredElbow    = rawElbow;
+  filteredGripper  = rawGripper;
+
+  filteredJoystick = analogRead(PIN_JOYSTICK_BASE);
+}
+
+// ============================================================
+// KENDALI BASE
+// ============================================================
+
+void controlBase() {
+
+  int rawJoystick = analogRead(PIN_JOYSTICK_BASE);
+
+  filteredJoystick = lowPassFilter(
+    filteredJoystick,
+    rawJoystick,
+    ALPHA_JOYSTICK
+  );
+
+  int joystickValue = round(filteredJoystick);
+  int baseSpeed = 0;
+
+  if (joystickValue < JOYSTICK_LEFT_LIMIT) {
+
+    int safeJoystickValue = constrain(
+      joystickValue,
+      0,
+      JOYSTICK_LEFT_LIMIT
+    );
+
+    baseSpeed = map(
+      safeJoystickValue,
+      0,
+      JOYSTICK_LEFT_LIMIT,
+      BASE_MAX_SPEED,
+      BASE_MIN_SPEED
+    );
+
+    currentBase -= baseSpeed;
+  }
+
+  else if (joystickValue > JOYSTICK_RIGHT_LIMIT) {
+
+    int safeJoystickValue = constrain(
+      joystickValue,
+      JOYSTICK_RIGHT_LIMIT,
+      1023
+    );
+
+    baseSpeed = map(
+      safeJoystickValue,
+      JOYSTICK_RIGHT_LIMIT,
+      1023,
+      BASE_MIN_SPEED,
+      BASE_MAX_SPEED
+    );
+
+    currentBase += baseSpeed;
+  }
+
+  currentBase = constrain(
+    currentBase,
+    BASE_MIN_ANGLE,
+    BASE_MAX_ANGLE
+  );
+
+  servoBase.write(currentBase);
+}
+
+// ============================================================
+// KENDALI SHOULDER
+// ============================================================
+
+void controlShoulder() {
+
+  rawShoulder = analogRead(PIN_FLEX_SHOULDER);
+
+  filteredShoulder = lowPassFilter(
+    filteredShoulder,
+    rawShoulder,
+    ALPHA_SHOULDER
+  );
+
+  float shoulderAngle = 0.0;
+
+  if (filteredShoulder <= SHOULDER_ADC_0) {
+
+    shoulderAngle = 0.0;
+  }
+
+  else if (filteredShoulder <= SHOULDER_ADC_30) {
+
+    shoulderAngle = mapFloat(
+      filteredShoulder,
+      SHOULDER_ADC_0,
+      SHOULDER_ADC_30,
+      0.0,
+      30.0
+    );
+  }
+
+  else if (filteredShoulder <= SHOULDER_ADC_60) {
+
+    shoulderAngle = mapFloat(
+      filteredShoulder,
+      SHOULDER_ADC_30,
+      SHOULDER_ADC_60,
+      30.0,
+      60.0
+    );
+  }
+
+  else if (filteredShoulder <= SHOULDER_ADC_90) {
+
+    shoulderAngle = mapFloat(
+      filteredShoulder,
+      SHOULDER_ADC_60,
+      SHOULDER_ADC_90,
+      60.0,
+      90.0
+    );
+  }
+
+  else if (filteredShoulder <= SHOULDER_ADC_120) {
+
+    shoulderAngle = mapFloat(
+      filteredShoulder,
+      SHOULDER_ADC_90,
+      SHOULDER_ADC_120,
+      90.0,
+      120.0
+    );
+  }
+
+  else {
+
+    shoulderAngle = 120.0;
+  }
+
+  targetShoulder = round(shoulderAngle);
+
+  targetShoulder = constrain(
+    targetShoulder,
+    SHOULDER_MIN_ANGLE,
+    SHOULDER_MAX_ANGLE
+  );
+
+  smoothServo(
+    currentShoulder,
+    targetShoulder,
+    servoShoulder,
+    SHOULDER_STEP
+  );
+}
+
+// ============================================================
+// KENDALI ELBOW DENGAN KALIBRASI BARU
+// ============================================================
+
+void controlElbow() {
+
+  rawElbow = analogRead(PIN_FLEX_ELBOW);
+
+  filteredElbow = lowPassFilter(
+    filteredElbow,
+    rawElbow,
+    ALPHA_ELBOW
+  );
+
+  float elbowAngle = 0.0;
+
+  if (filteredElbow >= ELBOW_ADC_UP_90) {
+
+    elbowAngle = 0.0;
+  }
+
+  else if (filteredElbow >= ELBOW_ADC_UP_60) {
+
+    elbowAngle = mapFloat(
+      filteredElbow,
+      ELBOW_ADC_UP_90,
+      ELBOW_ADC_UP_60,
+      0.0,
+      30.0
+    );
+  }
+
+  else if (filteredElbow >= ELBOW_ADC_UP_30) {
+
+    elbowAngle = mapFloat(
+      filteredElbow,
+      ELBOW_ADC_UP_60,
+      ELBOW_ADC_UP_30,
+      30.0,
+      60.0
+    );
+  }
+
+  else if (filteredElbow >= ELBOW_ADC_STRAIGHT) {
+
+    elbowAngle = mapFloat(
+      filteredElbow,
+      ELBOW_ADC_UP_30,
+      ELBOW_ADC_STRAIGHT,
+      60.0,
+      90.0
+    );
+  }
+
+  else if (filteredElbow >= ELBOW_ADC_DOWN_30) {
+
+    elbowAngle = mapFloat(
+      filteredElbow,
+      ELBOW_ADC_STRAIGHT,
+      ELBOW_ADC_DOWN_30,
+      90.0,
+      120.0
+    );
+  }
+
+  else if (filteredElbow >= ELBOW_ADC_DOWN_60) {
+
+    elbowAngle = mapFloat(
+      filteredElbow,
+      ELBOW_ADC_DOWN_30,
+      ELBOW_ADC_DOWN_60,
+      120.0,
+      150.0
+    );
+  }
+
+  else if (filteredElbow >= ELBOW_ADC_DOWN_90) {
+
+    elbowAngle = mapFloat(
+      filteredElbow,
+      ELBOW_ADC_DOWN_60,
+      ELBOW_ADC_DOWN_90,
+      150.0,
+      180.0
+    );
+  }
+
+  else {
+
+    elbowAngle = 180.0;
+  }
+
+  targetElbow = round(elbowAngle);
+
+  targetElbow = constrain(
+    targetElbow,
+    ELBOW_MIN_ANGLE,
+    ELBOW_MAX_ANGLE
+  );
+
+  smoothServo(
+    currentElbow,
+    targetElbow,
+    servoElbow,
+    ELBOW_STEP
+  );
+}
+
+// ============================================================
+// KENDALI GRIPPER
+// ============================================================
+
+void controlGripper() {
+
+  rawGripper = analogRead(PIN_FLEX_GRIPPER);
+
+  filteredGripper = lowPassFilter(
+    filteredGripper,
+    rawGripper,
+    ALPHA_GRIPPER
+  );
+
+  float gripperAngle = 0.0;
+
+  if (filteredGripper <= GRIPPER_ADC_OPEN) {
+
+    gripperAngle = 60.0;
+  }
+
+  else if (filteredGripper >= GRIPPER_ADC_CLOSE) {
+
+    gripperAngle = 0.0;
+  }
+
+  else {
+
+    gripperAngle = mapFloat(
+      filteredGripper,
+      GRIPPER_ADC_OPEN,
+      GRIPPER_ADC_CLOSE,
+      60.0,
+      0.0
+    );
+  }
+
+  targetGripper = round(gripperAngle);
+
+  targetGripper = constrain(
+    targetGripper,
+    GRIPPER_MIN_ANGLE,
+    GRIPPER_MAX_ANGLE
+  );
+
+  smoothServo(
+    currentGripper,
+    targetGripper,
+    servoGripper,
+    GRIPPER_STEP
+  );
+}
+
+// ============================================================
+// SMOOTH SERVO DAN ANTI-JITTER
+// ============================================================
+
+void smoothServo(
+  int &currentAngle,
+  int targetAngle,
+  Servo &servoMotor,
+  int movementStep
+) {
+
+  int angleDifference = targetAngle - currentAngle;
+
+  if (abs(angleDifference) <= SERVO_DEADBAND) {
+    return;
+  }
+
+  if (currentAngle < targetAngle) {
+
+    currentAngle += movementStep;
+
+    if (currentAngle > targetAngle) {
+      currentAngle = targetAngle;
+    }
+  }
+
+  else if (currentAngle > targetAngle) {
+
+    currentAngle -= movementStep;
+
+    if (currentAngle < targetAngle) {
+      currentAngle = targetAngle;
+    }
+  }
+
+  servoMotor.write(currentAngle);
+}
+
+// ============================================================
+// LOW-PASS FILTER
+// ============================================================
+
+float lowPassFilter(
+  float previousValue,
+  float newValue,
+  float alpha
+) {
+
+  return (alpha * newValue) +
+         ((1.0 - alpha) * previousValue);
+}
+
+// ============================================================
+// PEMETAAN FLOAT
+// ============================================================
+
+float mapFloat(
+  float inputValue,
+  float inputMin,
+  float inputMax,
+  float outputMin,
+  float outputMax
+) {
+
+  if (inputMax == inputMin) {
+    return outputMin;
+  }
+
+  return (
+    (inputValue - inputMin) *
+    (outputMax - outputMin) /
+    (inputMax - inputMin)
+  ) + outputMin;
+}
+
+// ============================================================
+// SERIAL MONITOR
+// ============================================================
+
+void serialMonitor() {
+
+  unsigned long currentTime = millis();
+
+  if (currentTime - previousSerialTime < SERIAL_INTERVAL) {
+    return;
+  }
+
+  previousSerialTime = currentTime;
+
+  Serial.print("Base:");
+  Serial.print(currentBase);
+
+  Serial.print(" | Shoulder ADC:");
+  Serial.print(rawShoulder);
+
+  Serial.print(" F:");
+  Serial.print(filteredShoulder, 1);
+
+  Serial.print(" T:");
+  Serial.print(targetShoulder);
+
+  Serial.print(" A:");
+  Serial.print(currentShoulder);
+
+  Serial.print(" | Elbow ADC:");
+  Serial.print(rawElbow);
+
+  Serial.print(" F:");
+  Serial.print(filteredElbow, 1);
+
+  Serial.print(" T:");
+  Serial.print(targetElbow);
+
+  Serial.print(" A:");
+  Serial.print(currentElbow);
+
+  Serial.print(" | Gripper ADC:");
+  Serial.print(rawGripper);
+
+  Serial.print(" F:");
+  Serial.print(filteredGripper, 1);
+
+  Serial.print(" T:");
+  Serial.print(targetGripper);
+
+  Serial.print(" A:");
+  Serial.println(currentGripper);
+}
